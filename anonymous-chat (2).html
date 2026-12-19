@@ -1,0 +1,449 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Anonymous Chat</title>
+<script src="https://cdn.tailwindcss.com/3.4.5"></script>
+<style>
+body{background:linear-gradient(135deg,#f472b6,#8b5cf6,#38bdf8);background-attachment:fixed}
+.chat-scroll::-webkit-scrollbar{width:6px}
+.chat-scroll::-webkit-scrollbar-thumb{background:rgba(255,255,255,.4);border-radius:3px}
+</style>
+</head>
+<body class="min-h-screen flex items-center justify-center p-3 sm:p-6">
+<div id="app" class="w-full max-w-2xl bg-white/95 backdrop-blur rounded-3xl shadow-2xl overflow-hidden flex flex-col" style="height:min(92vh,760px)">
+
+  <!-- Join screen -->
+  <div id="joinScreen" class="flex-1 flex flex-col items-center justify-center p-6 text-center gap-5">
+    <div class="text-5xl">💬</div>
+    <h1 class="text-2xl sm:text-3xl font-extrabold bg-gradient-to-r from-pink-500 via-purple-600 to-sky-500 bg-clip-text text-transparent">Anonymous Chat</h1>
+    <p class="text-slate-500 max-w-sm text-sm sm:text-base">No accounts, no servers. Both of you enter the same room code on this site (e.g. on two tabs or two devices on the same browser) to chat live. If you're alone, a demo partner keeps you company.</p>
+
+    <div class="w-full max-w-sm flex flex-col gap-3">
+      <div class="flex gap-2">
+        <input id="roomInput" value="ROOM-7X" maxlength="20" placeholder="Room code"
+          class="flex-1 min-h-[52px] rounded-xl border-2 border-purple-200 px-4 text-lg font-mono uppercase focus:outline-none focus:border-purple-500" aria-label="Room code">
+        <button id="createBtn" class="min-h-[52px] px-5 rounded-xl bg-gradient-to-r from-pink-500 to-purple-600 text-white font-bold active:scale-95 transition">Create</button>
+      </div>
+      <button id="joinBtn" class="min-h-[52px] rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-bold text-lg active:scale-95 transition">Join Room</button>
+      <p class="text-xs text-slate-400 mt-1">Tip: give your friend the room code — when they join the same code, you're chatting for real.</p>
+    </div>
+  </div>
+
+  <!-- Chat screen -->
+  <div id="chatScreen" class="flex-1 flex-col hidden">
+    <header class="flex items-center gap-3 px-4 sm:px-5 py-3 bg-gradient-to-r from-pink-500 via-purple-600 to-sky-500 text-white">
+      <div class="w-10 h-10 rounded-full bg-white/25 flex items-center justify-center text-xl">🕶️</div>
+      <div class="flex-1 min-w-0">
+        <div class="font-bold truncate">Room <span id="roomLabel" class="font-mono"></span></div>
+        <div id="peerStatus" class="text-xs text-white/85 truncate">Connecting…</div>
+      </div>
+      <button id="leaveBtn" class="min-h-[44px] px-4 rounded-xl bg-white/20 hover:bg-white/30 font-semibold text-sm active:scale-95 transition" aria-label="Leave chat">Leave</button>
+    </header>
+
+    <div id="connBanner" class="hidden px-4 py-2 text-xs font-medium bg-amber-50 text-amber-800 border-b border-amber-200"></div>
+
+    <div id="messages" class="flex-1 overflow-y-auto chat-scroll p-4 space-y-2 bg-slate-50" aria-live="polite"></div>
+
+    <div id="typing" class="px-4 pb-1 text-xs text-purple-600 font-medium h-5"></div>
+
+    <footer class="p-3 sm:p-4 bg-white border-t border-slate-100 flex items-end gap-2">
+      <textarea id="msgInput" rows="1" placeholder="Type a message…"
+        class="flex-1 resize-none min-h-[52px] max-h-32 rounded-2xl border-2 border-purple-200 px-4 py-3 text-base focus:outline-none focus:border-purple-500"
+        aria-label="Message"></textarea>
+      <button id="sendBtn" class="min-h-[52px] min-w-[52px] px-5 rounded-2xl bg-gradient-to-r from-pink-500 to-purple-600 text-white font-bold active:scale-95 transition disabled:opacity-50" aria-label="Send message">Send</button>
+    </footer>
+  </div>
+</div>
+
+<!-- Notification toast -->
+<div id="toast" class="fixed top-4 left-1/2 -translate-x-1/2 -translate-y-24 opacity-0 transition-all duration-300 z-50 px-5 py-3 rounded-2xl bg-slate-900 text-white text-sm font-semibold shadow-xl"></div>
+
+<script>
+(function(){
+  'use strict';
+
+  const joinScreen=document.getElementById('joinScreen');
+  const chatScreen=document.getElementById('chatScreen');
+  const roomInput=document.getElementById('roomInput');
+  const createBtn=document.getElementById('createBtn');
+  const joinBtn=document.getElementById('joinBtn');
+  const leaveBtn=document.getElementById('leaveBtn');
+  const roomLabel=document.getElementById('roomLabel');
+  const peerStatus=document.getElementById('peerStatus');
+  const messagesEl=document.getElementById('messages');
+  const msgInput=document.getElementById('msgInput');
+  const sendBtn=document.getElementById('sendBtn');
+  const typingEl=document.getElementById('typing');
+  const toast=document.getElementById('toast');
+  const connBanner=document.getElementById('connBanner');
+
+  // ---- Session state (in memory only) ----
+  let room=null;
+  let currentCode='';
+  let connected=false;
+  let realPeer=false;          // true when a real friend is present in the room
+  let connectedTimer=null;
+  let typingTimeout=null;
+  let botTimer=null;
+  let botReplyDelay=null;
+  let idCounter=0;
+  const pending=[];            // my messages awaiting seen
+  const ME='u'+Math.random().toString(36).slice(2,10);
+  const NAME='Guest-'+(Math.floor(Math.random()*900)+100);
+
+  // ---- Real-time transport via BroadcastChannel (same browser, other tabs) ----
+  let channel=null;
+  let peerSeenAt=0;
+  let peerTimer=null;
+
+  function openChannel(code){
+    closeChannel();
+    if(typeof BroadcastChannel==='undefined') return;
+    try{
+      channel=new BroadcastChannel('anonchat-'+code);
+      channel.onmessage=function(ev){ handleWire(ev.data); };
+    }catch(e){ channel=null; }
+  }
+  function closeChannel(){
+    if(channel){ try{ channel.close(); }catch(e){} channel=null; }
+    clearInterval(peerTimer);
+    peerTimer=null;
+  }
+  function wire(obj){
+    if(!channel) return;
+    obj.from=ME;
+    try{ channel.postMessage(obj); }catch(e){}
+  }
+
+  function handleWire(data){
+    if(!data || data.from===ME || !room) return;
+    if(data.type==='ping'){
+      peerSeenAt=Date.now();
+      setRealPeer(true);
+      wire({type:'pong'});
+    } else if(data.type==='pong'){
+      peerSeenAt=Date.now();
+      setRealPeer(true);
+    } else if(data.type==='msg'){
+      peerSeenAt=Date.now();
+      setRealPeer(true);
+      receiveMessage(data.text,data.name);
+    } else if(data.type==='typing'){
+      peerSeenAt=Date.now();
+      setRealPeer(true);
+      typingEl.textContent=(data.name||'Someone')+' is typing…';
+      clearTimeout(typingTimeout);
+      typingTimeout=setTimeout(function(){ typingEl.textContent=''; },1600);
+    } else if(data.type==='bye'){
+      if(realPeer){
+        addSystemNote((data.name||'Your friend')+' left the room.');
+        setRealPeer(false);
+        peerStatus.textContent='Waiting for friend…';
+      }
+    }
+  }
+
+  function setRealPeer(on){
+    if(on===realPeer) return;
+    realPeer=on;
+    if(on){
+      hideBanner();
+      peerStatus.textContent='Online · friend connected';
+      addSystemNote('Your friend joined the room.');
+      updateSendState();
+      // flush delivered status for our pending
+      pending.forEach(function(m){ if(!m.delivered){ setStatus(m,'delivered'); m.delivered=true; } });
+    } else {
+      peerStatus.textContent='Waiting for friend…';
+      addSystemNote('Your friend disconnected.');
+    }
+  }
+
+  // ---- Toast ----
+  let toastTimer=null;
+  function toastMsg(text){
+    toast.textContent=text;
+    toast.style.transform='translate(-50%,0)';
+    toast.style.opacity='1';
+    clearTimeout(toastTimer);
+    toastTimer=setTimeout(function(){
+      toast.style.transform='translate(-50%,-6rem)';
+      toast.style.opacity='0';
+    },2400);
+  }
+
+  function nowTime(){
+    const d=new Date();
+    return d.getHours().toString().padStart(2,'0')+':'+d.getMinutes().toString().padStart(2,'0');
+  }
+
+  function randomCode(){
+    const chars='ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let s='';
+    for(let i=0;i<4;i++) s+=chars[Math.floor(Math.random()*chars.length)];
+    return 'ROOM-'+s;
+  }
+
+  function showBanner(text){ connBanner.textContent=text; connBanner.classList.remove('hidden'); }
+  function hideBanner(){ connBanner.classList.add('hidden'); }
+
+  function updateSendState(){
+    sendBtn.disabled=!connected || !room;
+    msgInput.disabled=!room;
+  }
+
+  // ---- Messages ----
+  function addMessage(text,mine){
+    const wrap=document.createElement('div');
+    wrap.className='flex '+(mine?'justify-end':'justify-start');
+    const bubble=document.createElement('div');
+    bubble.className=(mine
+      ?'bg-gradient-to-br from-pink-500 to-purple-600 text-white rounded-2xl rounded-br-md max-w-[80%] sm:max-w-[70%] px-4 py-2.5 shadow-sm'
+      :'bg-white text-slate-800 border border-slate-200 rounded-2xl rounded-bl-md max-w-[80%] sm:max-w-[70%] px-4 py-2.5 shadow-sm');
+
+    const p=document.createElement('div');
+    p.className='text-[15px] break-words whitespace-pre-wrap';
+    p.textContent=text;
+    bubble.appendChild(p);
+
+    const meta=document.createElement('div');
+    meta.className='text-[10px] mt-1 flex items-center gap-1 '+(mine?'text-white/75 justify-end':'text-slate-400 justify-start');
+    const t=document.createElement('span');
+    t.textContent=nowTime();
+    meta.appendChild(t);
+
+    let status=null;
+    if(mine){
+      status=document.createElement('span');
+      status.className='status';
+      status.textContent='🕓';
+      status.title='Sending';
+      meta.appendChild(status);
+    }
+    bubble.appendChild(meta);
+    wrap.appendChild(bubble);
+    messagesEl.appendChild(wrap);
+    messagesEl.scrollTop=messagesEl.scrollHeight;
+    return {wrap:wrap,bubble:bubble,status:status,id:'m'+(++idCounter)};
+  }
+
+  function addSystemNote(text){
+    const wrap=document.createElement('div');
+    wrap.className='flex justify-center';
+    const pill=document.createElement('div');
+    pill.className='text-[11px] text-slate-500 bg-slate-200/70 rounded-full px-3 py-1';
+    pill.textContent=text;
+    wrap.appendChild(pill);
+    messagesEl.appendChild(wrap);
+    messagesEl.scrollTop=messagesEl.scrollHeight;
+  }
+
+  function setStatus(msgObj,state){
+    if(!msgObj||!msgObj.status) return;
+    if(state==='pending'){msgObj.status.textContent='🕓';msgObj.status.title='Sending';msgObj.status.className='status text-white/70';}
+    if(state==='sent'){msgObj.status.textContent='✓';msgObj.status.title='Sent';msgObj.status.className='status text-white/80';}
+    if(state==='delivered'){msgObj.status.textContent='✓✓';msgObj.status.title='Delivered';msgObj.status.className='status text-white/80';}
+    if(state==='seen'){msgObj.status.textContent='✓✓';msgObj.status.title='Seen';msgObj.status.className='status text-sky-300 font-bold';}
+  }
+
+  // ---- Demo partner (offline bot so the room always "works") ----
+  const botLines=[
+    'Hey there! 👋 How are you doing today?',
+    'That is a good point — tell me more.',
+    'Ha, I totally agree.',
+    'Interesting… can you elaborate?',
+    'Sounds like you had a productive day!',
+    'What are you working on right now?',
+    'Nice one! 😄',
+    'I am just a friendly demo partner, but I enjoy chatting.'
+  ];
+  let botLineIndex=0;
+
+  function scheduleBotReply(userText){
+    if(realPeer) return; // real friend present, don't interfere
+    clearTimeout(botReplyDelay);
+    const delay=700+Math.random()*900;
+    botReplyDelay=setTimeout(function(){
+      if(!connected || !room || realPeer) return;
+      clearTimeout(typingTimeout);
+      typingEl.textContent='Demo partner is typing…';
+      const replyDelay=800+Math.random()*900;
+      botTimer=setTimeout(function(){
+        typingEl.textContent='';
+        if(!connected || !room || realPeer) return;
+        let reply;
+        const low=(userText||'').toLowerCase();
+        if(low.indexOf('hello')>-1||low.indexOf('hi')>-1||low.indexOf('hey')>-1){
+          reply='Hi! 👋 Great to see you here.';
+        } else if(low.indexOf('how are you')>-1){
+          reply='I am doing great, thanks for asking! How about you?';
+        } else if(low.indexOf('bye')>-1){
+          reply='Bye for now! 👋';
+        } else if(low.indexOf('?')>-1){
+          reply='Good question — what do you think?';
+        } else {
+          reply=botLines[botLineIndex%botLines.length];
+          botLineIndex++;
+        }
+        receiveMessage(reply,'Demo partner');
+      },replyDelay);
+    },delay);
+  }
+
+  function receiveMessage(text,fromName){
+    typingEl.textContent='';
+    addMessage(text,false);
+    pending.forEach(function(m){
+      if(!m.seen){ setStatus(m,'seen'); m.seen=true; }
+    });
+    pending.length=0;
+    if(!document.hasFocus()){ toastMsg('New message received'); }
+  }
+
+  // ---- Connect flow ----
+  function startConnect(){
+    clearTimeout(connectedTimer);
+    peerStatus.textContent='Connecting…';
+    showBanner('Connecting to your room…');
+    connectedTimer=setTimeout(function(){
+      if(!room) return;
+      connected=true;
+      hideBanner();
+      if(!realPeer) peerStatus.textContent='Waiting for friend… (demo partner active)';
+      updateSendState();
+      pending.forEach(function(m){ if(!m.delivered){ setStatus(m,'delivered'); m.delivered=true; } });
+      // announce presence to any real peer in the room
+      wire({type:'ping',name:NAME});
+      // start presence heartbeat
+      clearInterval(peerTimer);
+      peerTimer=setInterval(function(){
+        if(!room) return;
+        wire({type:'ping',name:NAME});
+        if(realPeer && Date.now()-peerSeenAt>6000){ setRealPeer(false); }
+      },2500);
+      // greet from demo partner if no real peer after a moment
+      setTimeout(function(){
+        if(connected && room && !realPeer && messagesEl.children.length<3){
+          receiveMessage('Hi! I am your demo partner in room '+currentCode+'. Share the code with a friend to chat for real! 👋');
+        }
+      },1400);
+    },700);
+  }
+
+  // ---- Send flow ----
+  function sendMessage(){
+    const text=msgInput.value.trim();
+    if(!text) return;
+    if(!room) return;
+    if(!connected){ toastMsg('Not connected yet'); return; }
+    const m=addMessage(text,true);
+    setStatus(m,'pending');
+    pending.push(m);
+
+    setTimeout(function(){ if(!m.sent){ setStatus(m,'sent'); m.sent=true; } },120);
+
+    // real transport
+    wire({type:'msg',text:text,name:NAME});
+    if(realPeer){
+      setTimeout(function(){ if(!m.delivered){ setStatus(m,'delivered'); m.delivered=true; } },400);
+    } else {
+      setTimeout(function(){ if(!m.delivered){ setStatus(m,'delivered'); m.delivered=true; } },300);
+      scheduleBotReply(text);
+    }
+
+    msgInput.value='';
+    msgInput.style.height='auto';
+    msgInput.focus();
+  }
+
+  // ---- Enter / leave ----
+  function enterRoom(code){
+    room=code.toUpperCase();
+    currentCode=room;
+    roomLabel.textContent=room;
+    joinScreen.classList.add('hidden');
+    chatScreen.classList.remove('hidden');
+    chatScreen.classList.add('flex');
+    messagesEl.innerHTML='';
+    pending.length=0;
+    connected=false;
+    realPeer=false;
+    idCounter=0;
+    botLineIndex=0;
+    peerSeenAt=0;
+    peerStatus.textContent='Connecting…';
+    updateSendState();
+    addSystemNote('Room '+room+' opened — share this code with your friend.');
+    msgInput.focus();
+    openChannel(room);
+    startConnect();
+  }
+
+  function leaveRoom(){
+    if(room && channel) wire({type:'bye',name:NAME});
+    clearTimeout(connectedTimer);
+    clearTimeout(typingTimeout);
+    clearTimeout(botTimer);
+    clearTimeout(botReplyDelay);
+    clearInterval(peerTimer);
+    closeChannel();
+    connected=false;
+    realPeer=false;
+    room=null;
+    currentCode='';
+    typingEl.textContent='';
+    chatScreen.classList.add('hidden');
+    chatScreen.classList.remove('flex');
+    joinScreen.classList.remove('hidden');
+    hideBanner();
+    updateSendState();
+    toastMsg('You left the room');
+  }
+
+  // ---- Events ----
+  createBtn.addEventListener('click',function(){
+    let code=roomInput.value.trim().toUpperCase();
+    if(!code) code=randomCode();
+    roomInput.value=code;
+    enterRoom(code);
+  });
+  joinBtn.addEventListener('click',function(){
+    let code=roomInput.value.trim().toUpperCase();
+    if(!code){ roomInput.focus(); toastMsg('Enter a room code first'); return; }
+    enterRoom(code);
+  });
+  roomInput.addEventListener('keydown',function(e){
+    if(e.key==='Enter'){ e.preventDefault(); joinBtn.click(); }
+  });
+
+  sendBtn.addEventListener('click',sendMessage);
+  msgInput.addEventListener('keydown',function(e){
+    if(e.key==='Enter'&&!e.shiftKey){ e.preventDefault(); sendMessage(); }
+  });
+  msgInput.addEventListener('input',function(){
+    msgInput.style.height='auto';
+    msgInput.style.height=Math.min(msgInput.scrollHeight,128)+'px';
+    if(connected && room){
+      wire({type:'typing',name:NAME});
+      clearTimeout(typingTimeout);
+      typingTimeout=setTimeout(function(){ typingEl.textContent=''; },1600);
+    }
+  });
+
+  leaveBtn.addEventListener('click',leaveRoom);
+
+  window.addEventListener('beforeunload',function(){
+    if(room && channel) wire({type:'bye',name:NAME});
+    clearTimeout(connectedTimer);
+    clearTimeout(botReplyDelay);
+    closeChannel();
+  });
+
+  updateSendState();
+  joinScreen.classList.remove('hidden');
+})();
+</script>
+</body>
+</html>
